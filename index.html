@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="en"><head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>SMC NUCLEAR V2 - BTC + GOLD</title>
+<link rel="manifest" href="data:application/manifest+json,{\"name\":\"SMC NUCLEAR V2\",\"short_name\":\"NUKE\",\"start_url\":\".\",\"display\":\"standalone\",\"background_color\":\"#000\",\"theme_color\":\"#00ff9d\"}">
+<style>
+  body{margin:0;padding:20px;background:#000;color:#0f0;font-family:monospace;text-align:center;min-height:100vh}
+  h1{font-size:2.8rem;color:#00ff9d;text-shadow:0 0 25px #00ff9d}
+  .card{max-width:650px;margin:20px auto;background:#0a0a0a;padding:20px;border-radius:20px;border:3px solid #00ff9d;box-shadow:0 0 40px rgba(0,255,157,0.4)}
+  .prices{font-size:2rem;margin:15px}
+  .asset{margin:15px 0;padding:15px;background:#111;border-radius:12px}
+  #signalBTC,#signalXAU{padding:20px;font-size:1.8rem;font-weight:bold;border-radius:12px;margin:10px 0;min-height:70px}
+  .buy{background:#001a00;border:3px solid #00ff9d;color:#00ff9d;box-shadow:0 0 40px #00ff9d}
+  .sell{background:#1a0000;border:3px solid #ff3366;color:#ff3366;box-shadow:0 0 40px #ff3366}
+  .wait{background:#111;color:#888}
+  .btn{background:#00ff9d;color:#000;padding:16px 40px;border:none;border-radius:50px;font-size:1.4rem;margin:10px;cursor:pointer;font-weight:bold}
+  .log{background:#000;padding:15px;border-radius:12px;margin-top:20px;max-height:500px;overflow:auto;text-align:left;font-size:0.9rem;color:#0f0}
+</style>
+</head>
+<body>
+<h1>SMC NUCLEAR V2</h1>
+<div class="card">
+  <div class="prices" id="prices">Loading BTC & GOLD...</div>
+  
+  <div class="asset">₿ BITCOIN <div id="signalBTC" class="wait">Scanning BTC...</div></div>
+  <div class="asset">🟡 GOLD (XAUUSD) <div id="signalXAU" class="wait">Scanning GOLD...</div></div>
+  
+  <button class="btn" onclick="scanAll()">SCAN NOW</button>
+  <button class="btn" onclick="auto=!auto;this.textContent=auto?'AUTO: ON':'AUTO: OFF';auto&&setInterval(scanAll,5*60*1000)">AUTO: OFF</button>
+</div>
+<div class="log" id="log"></div>
+
+<script>
+// ================== CONFIG ==================
+const BOT_TOKEN = '8595804085:AAGV9gVZqZ5FEmWNxveeEQnpgBL64hmH8wo';
+const CHAT_ID   = '-1003329096261';     // Apna channel
+let lastSignal = {BTC:0, XAU:0};
+let auto = false;
+// ===========================================
+
+function log(t){const l=document.getElementById('log');l.innerHTML=`${new Date().toLocaleTimeString()} → ${t}<br>`+l.innerHTML;}
+
+function livePrice(){
+  // BTC
+  new WebSocket('wss://stream.binance.com:9443/ws/btcusdt@trade').onmessage=e=>{
+    const p=parseFloat(JSON.parse(e.data).p).toFixed(1);
+    document.getElementById('prices').innerHTML=`₿ BTC: $${p}  🟡 GOLD: ${document.getElementById('prices').innerText.split('GOLD:')[1]||'...'}`;
+  };
+  // GOLD
+  new WebSocket('wss://stream.binance.com:9443/ws/xauusdt@trade').onmessage=e=>{
+    const p=parseFloat(JSON.parse(e.data).p).toFixed(2);
+    document.getElementById('prices').innerHTML=`₿ BTC: ${document.getElementById('prices').innerText.split('BTC:')[1]?.split(' ')[0]||'...'}  🟡 GOLD: $${p}`;
+  };
+}
+livePrice();
+
+async function klines(symbol,tf,lim=400){
+  const r=await fetch(`https://api.binance.com/api/v3/klines?symbol=${symbol}&interval=${tf}&limit=${lim}`);
+  const d=await r.json();
+  return d.map(c=>({o:+c[1],h:+c[2],l:+c[3],c:+c[4],v:+c[5]}));
+}
+
+function detectOB(candles){
+  const bull=[],bear=[];
+  for(let i=5;i<candles.length-2;i++){
+    const p=candles[i-1], n=candles[i];
+    if(p.c<p.o && n.c>n.o && n.c>p.h && n.l<=p.l) bull.push({price:p.l, idx:i});
+    if(p.c>p.o && n.c<n.o && n.c<p.l && n.h>=p.h) bear.push({price:p.h, idx:i});
+  }
+  return {bull:bull.at(-1), bear:bear.at(-1)};
+}
+
+function detectFVG(candles){
+  for(let i=2;i<candles.length;i++){
+    const a=candles[i-2], c=candles[i];
+    if(a.h < c.l) return {type:'bull', top:c.l, bot:a.h};
+    if(a.l > c.h) return {type:'bear', top:a.l, bot:c.h};
+  }
+  return null;
+}
+
+function isLondonNY(){const h=new Date().getUTCHours(); return (h>=7 && h<=16);}
+
+async function send(msg){
+  if(BOT_TOKEN.includes(':')) 
+    await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendMessage?chat_id=${CHAT_ID}&text=${encodeURIComponent(msg)}&parse_mode=HTML`);
+}
+
+async function scanAsset(symbol, display, signalElId){
+  if(!isLondonNY()) return;
+  const [m15, h1] = await Promise.all([klines(symbol,'15m',300), klines(symbol,'1h',200)]);
+  const price = m15[m15.length-1].c.toFixed(symbol==='BTCUSDT'?1:2);
+  const volSpike = m15[m15.length-1].v > m15[m15.length-2].v * 2.5;
+  const ob15 = detectOB(m15);
+  const ob1h = detectOB(h1);
+  const fvg = detectFVG(m15.slice(-15));
+  const now = Date.now();
+  const el = document.getElementById(signalElId);
+
+  if(ob15.bull && ob1h.bull && fvg?.type==='bull' && volSpike &&
+     price >= ob15.bull.price*0.994 && price <= ob15.bull.price*1.009 &&
+     now - lastSignal[display] > 60*60*1000){
+    const entry=price, sl=(ob15.bull.price - (symbol==='BTCUSDT'?380:8)).toFixed(symbol==='BTCUSDT'?0:1);
+    const tp=(parseFloat(entry) + (parseFloat(entry)-sl)*4).toFixed(symbol==='BTCUSDT'?0:1);
+    const msg=`<b>NUCLEAR ${display} LONG</b>\nEntry: $${entry}\nTP: $${tp}\nSL: $${sl}\nRR: 1:4+\nSetup: OB + FVG + Liquidity + Volume\nTime: ${new Date().toLocaleString()}`;
+    await send(msg); el.innerHTML="LONG FIRED!"; el.className="buy"; lastSignal[display]=now;
+    log(`${display} LONG @ ${entry}`);
+    return;
+  }
+
+  if(ob15.bear && ob1h.bear && fvg?.type==='bear' && volSpike &&
+     price <= ob15.bear.price*1.006 && price >= ob15.bear.price*0.991 &&
+     now - lastSignal[display] > 60*60*1000){
+    const entry=price, sl=(ob15.bear.price + (symbol==='BTCUSDT'?380:8)).toFixed(symbol==='BTCUSDT'?0:1);
+    const tp=(parseFloat(entry) - (sl-parseFloat(entry))*4).toFixed(symbol==='BTCUSDT'?0:1);
+    const msg=`<b>NUCLEAR ${display} SHORT</b>\nEntry: $${entry}\nTP: $${tp}\nSL: $${sl}\nRR: 1:4+\nSetup: OB + FVG + Liquidity + Volume\nTime: ${new Date().toLocaleString()}`;
+    await send(msg); el.innerHTML="SHORT FIRED!"; el.className="sell"; lastSignal[display]=now;
+    log(`${display} SHORT @ ${entry}`);
+    return;
+  }
+  
+  el.innerHTML="Waiting..."; el.className="wait";
+}
+
+async function scanAll(){
+  log("Scanning BTC + GOLD...");
+  await Promise.all([
+    scanAsset('BTCUSDT','BTC','signalBTC'),
+    scanAsset('XAUUSDT','GOLD','signalXAU')
+  ]);
+}
+
+// Start
+scanAll();
+setInterval(scanAll, 5*60*1000);
+</script>
+</body></html>
